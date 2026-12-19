@@ -18,9 +18,9 @@ The game is ~115 plain unminified scripts on `globalThis.SQ`; 53 of them (physic
 
 - `game.py pull`: downloads index.html + every `<script src>` in page order into `game/current` (old one to `game/prev`), `build` writes `game/current/sim.json` (scripts with no browser globals, in order), `diff` writes per-file unified diffs to `game/diff` and `game/diff.md` (`SIM` marks files the sim loads).
 - `sim/game.mjs`: `load()` runs the `sim.json` scripts in Node (stubs `window`, `localStorage`), checks the SQ pieces exist, parses the shot keys from `ui.js` `KEYS.codes`. `rules()` = ranked settings (`SQ.STANDARD` + `SQ.UNAIDED`) with every assist off.
-- `sim/worker.mjs`: N matches per Node process, JSON lines on stdin/stdout (obs as base64 float32). The agent is player 0 vs `SQ.Opponent` (a graded opponent or a named rival, `--grade`, `--span`, `--rivals`). One sim tick is exactly one frame step of main.js (`sim.update(1/240, input)`); key presses go through the same calls main.js makes (`sim.shot`, `sim.release`, `sim.holdPress`, `sim.stretchKey`, `sim.bounceBall`, `match.appeal`) and `input` is built like `readInput` (arrows held before a shot key within 130 ms aim it, others run).
-- `common.py`: `Workers`, `Net` (obs norm -> MLP -> LSTMCell -> heads + value). Heads: run x (3), run z (3), shot key (none + 7), Shift, Space, F (let).
-- `train.py`: recurrent PPO; opponent grade starts at `--grade` and goes up `--step` when the win rate over the last 200 matches reaches `--promote` (grade is saved in the checkpoint). `eval.py`: win rate, keys/s, stroke timing labels, reaction latency.
+- `sim/worker.mjs`: N matches per Node process, JSON lines on stdin/stdout (obs as base64 float32, 2 rows per match: seat 0 and seat 1). Each match has a mode: `CPU` (seat 1 is `SQ.Opponent`, a graded opponent or a named rival, `--grade`, `--span`, `--rivals`; its obs row is zeros) or `POLICY` (seat 1 is keys too, driven by Python: self-play or a snapshot). Python sends the mode of each match's next match with every step (`next`). One sim tick is exactly one frame step of main.js (`sim.update(1/240, input)`); key presses go through the same calls main.js makes (`sim.shot`, `sim.release`, `sim.holdPress`, `sim.stretchKey`, `sim.bounceBall`, `match.appeal`) and `input` is built like `readInput` (arrows held before a shot key within 130 ms aim it, others run).
+- `common.py`: `Workers`, `Net` (obs norm -> MLP -> LSTMCell -> heads + value). Heads: run x (3), run z (3), shot key (none + one per `ui.js` shot key), Shift, Space, F (let). Obs/action migration (below).
+- `train.py`: recurrent PPO over all seats, a `learn` mask per seat and step. Matches: `--cpu-share` vs the game CPU, `--snap-share` vs a frozen snapshot (PFSP on win rate, recent-5 half the time; the snapshot has its own LSTM state), the rest self-play where both seats learn. Snapshot every `--snap-every` its into `pool.pt` (names/heads kept per entry). CPU grade starts at `--grade` and goes up `--step` when the win rate over the last 200 CPU matches reaches `--promote` (grade saved in the checkpoint). `eval.py`: vs CPU or `--vs other.pt`; win rate, keys/s, stroke timing labels, reaction latency, win by ping band.
 - `start.ps1` / `stop.ps1`: background training (resumes `runs/main/ckpt.pt`), log `runs/main/train.log`.
 
 ## No automatic timing
@@ -30,6 +30,18 @@ The game can time strokes for you. All of it is off, so the bot must time every 
 - A serve key let go in the first half of the toss is a "tap" that the game times for you (`release`, `a.safe`). The worker never lets a shot key up before half the toss is gone (`releaseOk`).
 - `footwork: 'off'`, `autoT: false`, `autoDive: false`, and `autoLunge: false` unless `--auto-lunge` (ranked allows Auto-lunge; it also auto-waits the racket for the lunge, `arm.wait`).
 - Markers off (`timing`, `landing`, `stand`, `letCue`); the obs never contains the game's predicted contact point (`sim.pred`, `p.spot`, `p.ideal`).
+
+## Self-play plumbing
+
+The sim treats player 0 as "you" and player 1 as the CPU. For a `POLICY` match the worker, per instance, without touching game code: sets `players[1].ai = null`; wraps `sim.updatePlayer` so player 1 reads its own `input` (the game passes one `input` to both); wraps `match.setupServe` to lend player 1 a stub ai (`serveHabit`, `rememberServe`, `serveDelay`) for that call, because it assumes one; and for player 1's key releases swaps `sim.players` for the call, because `Sim.release` is hard-wired to `players[0]` (everything under it indexes players by id). Other key calls take a player index. Squash shares one court facing the front wall, so seats need no mirroring. Checked: 143 random-vs-random matches, points 1013 vs 996.
+
+## Ping
+
+Each match draws a ping (`--ping` 10-200 ms round trip, ranked calls a match off over 200; `--offline` share with 0), same for both seats, and it is in the obs (`ping` = ms / 200) so the policy knows it. Live, read it from the game (`SQ.Net` instance `.ping`). Simulated as online play shows it (net.js): your own player and your own ball are local, so no extra delay; the opponent's position is extrapolated from their last update (`drive`, so ~30% of one-way extra lag here) and their swing pose arrives one way late (`pose`); after their strike the ball waits at their strings until word of it comes (`steps`, `HOLD`), then hurries to catch up, so the ball is one way late from their strike and that lag shrinks to 0 over about half a one-way more. All on top of the human `see` delay.
+
+## Adding or removing obs and actions
+
+Every obs value has a name (`add('ball.x', ...)` in `Seat.observe`) and every action head option has a name (`HEADS` in worker.mjs; shot options are `code:shot:aim` straight from `ui.js`, so a new shot key in the game appears by itself). Checkpoints and pool entries store `names` and `heads`. On `--resume` (and in eval), when they differ from the worker: `common.migrate` remaps the first Linear's columns and the Norm stats by obs name (new obs: zero weight, mean 0 var 1, so the policy's output is unchanged), remaps the policy head's rows by (head, option) (new options: zero weight and the default bias, -2 for button/shot options), keeps everything else, resets the optimizer state, and prints `MIGRATED checkpoint: ...` with what was added and removed. Pool snapshots are migrated the same way. Just edit `observe`/`HEADS`/`setWant` and resume. A new head (not just new options) works the same way; changing `hidden` can't be migrated.
 
 ## Human model (sim/worker.mjs `human()`)
 
@@ -43,5 +55,5 @@ Sampled per match, so every match is a slightly different person:
 
 1. `uv run game.py pull` (pulls, rebuilds sim.json, diffs). Read `game/diff.md`, especially `SIM` files and `ui.js` key changes.
 2. Smoke: `uv run train.py --minutes 2 --workers 4 --out runs/smoke`. `game load: missing ...` names what broke.
-3. If the obs layout in `worker.mjs` changes, `--resume` refuses: retrain or widen the first Linear by hand.
+3. A changed obs or action layout migrates by name on `--resume` (see above); check the `MIGRATED` line.
 4. `.\stop.ps1`, `.\start.ps1`.
