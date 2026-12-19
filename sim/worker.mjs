@@ -7,7 +7,9 @@ const HZ = 240, DT = 1 / HZ, HIST = 112;
 const { SQ, shots: SHOTS } = load();
 if (process.env.SQ_AHEAD !== '1') SQ.Sim.prototype.planAhead = function () {};
 const C = SQ.Physics.COURT;
-const RW = { point: 1, win: 2, strike: 0.05, key: 0.0005, hold: 0.002 };
+// still: per second an arrow is held with no ball live (stand and celebrate, don't wander). flip: per direction change (Seat.setWant),
+// 3x for a turn straight round. let: a let or stroke given on your own appeal; noLet: a no let on one
+const RW = { point: 1, win: 2, strike: 0.05, key: 0.0005, hold: 0.002, still: 0.04, flip: 0.0015, let: 0.2, noLet: 0.3 };
 const CPU = 0, POLICY = 1;
 const pingFor = (cfg) => (Math.random() < cfg.offline ? 0 : Math.round(rnd(cfg.ping[0], cfg.ping[1])));
 const { makeAgent } = await import('./agent.mjs');
@@ -22,18 +24,25 @@ const irnd = (a, b) => Math.floor(rnd(a, b + 1));
    - shot key: 1 = hold some shot key, 0 = none. Which shot stays the policy's. Pressed as soon as there is a ball to play or a
      serve to toss; let go where the assisted swing would start (sim.js updateArm: contact - lead), early by the seat's own
      finger delay. With no ball coming and no serve, no key.
-   - Shift, Space, F: up. No assist presses them (the variant, a lunge or bounce, a let appeal): left to the policy to find. */
-const MOVE_DEAD = 0.15, READY_AT = 0.8;
+   - Shift, Space: up. No assist presses them (the variant, a lunge or bounce): left to the policy to find.
+   - F: down while the game's let cue would show (officiating.js offering(), for either seat): something to ask about that has
+     lasted a moment (Watch.stillThere) and an appeal is allowed now, or a ball not got up that you were kept from (dying).
+   - No live ball for you (between points, the referee, an interval): stand still, no keys.
+   Feet have hysteresis (start beyond MOVE_GO, stop inside MOVE_STOP) so the labels don't flicker around the goal. */
+const MOVE_GO = 0.3, MOVE_STOP = 0.1, READY_AT = 0.8;
 function teach(env, i) {
   const sim = env.sim, m = sim.match, p = sim.players[i], h = sim.hold, r = sim.rally, sw = p.swing, seat = env.seats[i];
   const out = [-1, -1, -1, 0, 0, 0];
   if (p.ai || m.state === 'over') return [-1, -1, -1, -1, -1, -1];
+  const prev = env.taught[i];
+  if (seat.dead()) { out[0] = out[1] = 1; out[2] = 0; out[5] = m.state === 'dying' && m.dead && m.dead.winner !== i && m.canAppeal(i) ? 1 : 0; prev[0] = prev[1] = 1; return out; }
   const fingers = (seat.h.motor + 6) / HZ, lead = sw && sw.kind && SQ.Swings[sw.kind] ? SQ.Swings[sw.kind].lead : 0.11;
   if (h) {
     if (h.who === i) out[2] = h.state === 'toss' && h.tc - sim.time <= lead + fingers ? 0 : 1;
     return out;
   }
   if (!r || r.over || m.state !== 'rally') return out;
+  out[5] = r.by === 1 - i && m.watch.stillThere(sim.time) && m.canAppeal(i) ? 1 : 0;
   const win = sim.legalWindow(i);
   let goal = null;
   if (win) {
@@ -46,10 +55,10 @@ function teach(env, i) {
     if (r.by === i) goal = m.clearSpot(i);
   }
   if (goal) {
-    const dx = goal.x - p.x, dz = goal.z - p.z;
-    out[0] = dx < -MOVE_DEAD ? 0 : dx > MOVE_DEAD ? 2 : 1;
-    out[1] = dz < -MOVE_DEAD ? 0 : dz > MOVE_DEAD ? 2 : 1;
-  }
+    const axis = (d, k) => { const was = prev[k], go = (s) => (was === 1 + s ? MOVE_STOP : MOVE_GO); return d < -go(-1) ? 0 : d > go(1) ? 2 : 1; };
+    out[0] = prev[0] = axis(goal.x - p.x, 0);
+    out[1] = prev[1] = axis(goal.z - p.z, 1);
+  } else prev[0] = prev[1] = 1;
   return out;
 }
 
@@ -76,6 +85,7 @@ class Env {
     sim.startMatch(Object.assign({ length: 'quick', to, first: 'random', warmup: false }, pick.opts));
     this.oppInfo = pick;
     this.seats = [new Seat(this, 0), new Seat(this, 1)];
+    this.taught = [[1, 1], [1, 1]];
     if (this.mode === POLICY) {
       const p1 = sim.players[1], m = sim.match;
       p1.ai = null; p1.posture = 'normal'; p1.fh = Math.random() < 0.85 ? 1 : -1;
@@ -109,7 +119,7 @@ class Env {
 
   step(acts, skip) {
     const sim = this.sim, m = sim.match, live = this.mode === POLICY ? [0, 1] : [0];
-    const ev0 = this.seats.map((s) => s.events), r = [0, 0];
+    const ev0 = this.seats.map((s) => s.events), fl0 = this.seats.map((s) => s.flips), r = [0, 0];
     let over = false;
     for (const i of live) this.seats[i].setWant(acts[i], this.steps);
     for (let j = 0; j < skip; j++) {
@@ -125,6 +135,10 @@ class Env {
           st.strikes++; r[e.who] += RW.strike;
           if (e.label) st.labels[e.label] = (st.labels[e.label] || 0) + 1;
           this.seats[e.who ^ 1].oppStrikeAt = this.steps;
+        } else if (e.type === 'decision' && (e.appeal === 0 || e.appeal === 1) && this.seats[e.appeal].appealed) {
+          const st = this.seats[e.appeal]; st.appealed = false;
+          if (e.call === 'NO LET') r[e.appeal] -= RW.noLet;
+          else if (e.call === 'LET' || e.call === 'STROKE') { r[e.appeal] += RW.let; st.granted++; }
         } else if (e.type === 'matchover') over = true;
       }
       sim.out.length = 0;
@@ -132,17 +146,19 @@ class Env {
       for (const i of live) {
         const st = this.seats[i];
         if (h && h.who === i && h.state === 'ready') { if ((st.holdT += DT) > 4) r[i] -= RW.hold; } else st.holdT = 0;
+        if ((st.keys[0] || st.keys[1] || st.keys[2] || st.keys[3]) && st.dead()) { r[i] -= RW.still * DT; st.wander += DT; }
       }
       this.frames.unshift(frame(sim, this.steps, this.lastStrike)); this.frames.length = HIST;
       if (over || m.state === 'over') { over = true; break; }
     }
-    for (const i of [0, 1]) r[i] -= RW.key * (this.seats[i].events - ev0[i]);
+    for (const i of [0, 1]) r[i] -= RW.key * (this.seats[i].events - ev0[i]) + RW.flip * (this.seats[i].flips - fl0[i]);
     const trunc = !over && this.steps > this.max;
     let info = null;
     if (over || trunc) {
       const win = m.winner === 0 ? 1 : m.winner === 1 ? -1 : Math.sign(m.points[0] - m.points[1]);
       if (over) { r[0] += RW.win * win; r[1] -= RW.win * win; }
-      const seat = (x) => ({ events: x.events, strikes: x.strikes, labels: x.labels, react: x.react, h: x.h, reviews: x.reviews, reviewsWon: m.tally[x.i].reviewsWon });
+      const seat = (x) => ({ events: x.events, strikes: x.strikes, labels: x.labels, react: x.react, h: x.h, reviews: x.reviews, reviewsWon: m.tally[x.i].reviewsWon,
+        flips: x.flips, wander: x.wander, appeals: x.appeals, granted: x.granted });
       info = { mode: this.mode, win, score: [m.points[0], m.points[1]], to: m.to, grade: this.oppInfo.grade, opp: this.oppInfo.name, ping: this.ping,
         ticks: this.steps, trunc, seats: this.mode === POLICY ? [seat(this.seats[0]), seat(this.seats[1])] : [seat(this.seats[0])] };
       if (trunc) info.term = this.observe().map((o) => Buffer.from(new Float32Array(o).buffer).toString('base64'));

@@ -53,8 +53,11 @@ export function makeAgent(SQ, SHOTS) {
       this.arrowAt = new Float64Array(4).fill(-1e9); this.arrowAim = new Uint8Array(4);
       this.shotAt = -1e9; this.tappedAt = -1e9;
       this.bucket = this.h.burst;
-      this.events = 0; this.strikes = 0; this.labels = {}; this.react = []; this.oppStrikeAt = null; this.holdT = 0;
+      this.events = 0; this.strikes = 0; this.labels = {}; this.react = []; this.oppStrikeAt = null; this.holdT = 0; this.wander = 0;
       this.reviews = 0; this.revFor = null; this.revAt = null;
+      this.appeals = 0; this.granted = 0; this.appealed = false;
+      this.dir = [1, 1]; this.lastDir = [0, 0]; this.dirAt = [-1e9, -1e9]; this.flips = 0;
+      this.won = 0; this.lost = 0; this.cheerAt = null; this.cheerKind = null;
     }
 
     get sim() { return this.env.sim; }
@@ -93,7 +96,7 @@ export function makeAgent(SQ, SHOTS) {
         sim.stretchKey(i, this.input.mx, this.input.mz, twice);
       } else if (k === K_LET) {
         const m = sim.match;
-        if (m && (m.state === 'rally' || m.state === 'dying')) m.appeal(i);
+        if (m && (m.state === 'rally' || m.state === 'dying') && m.appeal(i)) { this.appeals++; this.appealed = true; }
       }
     }
 
@@ -142,8 +145,33 @@ export function makeAgent(SQ, SHOTS) {
       if (this.revAt !== null && steps >= this.revAt) { this.revAt = null; if (m.review(this.i)) this.reviews++; }
     }
 
+    /** After a point: now and then a gesture, as a person would (between.js ask, the same call as the 1-5 keys).
+        Seen after the same sight and finger delay as a key. Not a policy action. */
+    cheer(steps) {
+      const m = this.sim.match, t = m && m.tally;
+      if (!t) return;
+      const won = t[this.i].rallies || 0, lost = t[this.i ^ 1].rallies || 0;
+      if (won !== this.won || lost !== this.lost) {
+        const roll = Math.random(), pick = (l) => l[Math.floor(Math.random() * l.length)];
+        this.cheerKind = won > this.won ? (roll < 0.5 ? pick(['fist', 'fist', 'thumb', 'wave', 'dust']) : null) : lost > this.lost && roll < 0.15 ? pick(['clap', 'thumb', 'shrug']) : null;
+        this.cheerAt = this.cheerKind ? steps + this.h.see + this.h.motor + irnd(0, 60) : null;
+        this.won = won; this.lost = lost;
+      }
+      if (this.cheerAt !== null && steps >= this.cheerAt) {
+        this.cheerAt = null;
+        if (SQ.Between && SQ.Between.may(this.sim)) SQ.Between.ask(this.sim, this.sim.players[this.i], this.cheerKind);
+      }
+    }
+
+    /** No live ball for this seat to play or serve: between points, waiting on the referee, an interval. */
+    dead() {
+      const m = this.sim.match, h = this.sim.hold;
+      return !!m && m.state !== 'rally' && !h;
+    }
+
     fingers(steps) {
       this.referee(steps);
+      this.cheer(steps);
       const { keys, want, h } = this;
       this.bucket = Math.min(h.burst, this.bucket + h.rate);
       for (let k = 0; k < NK; k++) {
@@ -163,6 +191,15 @@ export function makeAgent(SQ, SHOTS) {
       next[0] = a[0] === 0; next[1] = a[0] === 2; next[2] = a[1] === 0; next[3] = a[1] === 2;
       if (a[2] > 0) next[K_SHOT + a[2] - 1] = 1;
       next[K_SHIFT] = a[3]; next[K_SPACE] = a[4]; next[K_LET] = a[5];
+      // direction changes, for smoothness: a start or stop is 1, a turn straight round (or back the way you just came) is 3
+      for (let ax = 0; ax < 2; ax++) {
+        const v = a[ax], was = this.dir[ax];
+        if (v === was) continue;
+        const now = v - 1, old = was - 1;
+        const back = now !== 0 && (old === -now || (old === 0 && this.lastDir[ax] === -now && steps - this.dirAt[ax] < 48));
+        if (old) { this.lastDir[ax] = old; this.dirAt[ax] = steps; }
+        this.dir[ax] = v; this.flips += back ? 3 : 1;
+      }
       for (let k = 0; k < NK; k++) {
         if (next[k] !== w[k]) { w[k] = next[k]; this.wantAt[k] = steps; this.readyAt[k] = steps + Math.max(4, this.h.motor + gauss() * this.h.jitter); }
       }

@@ -34,11 +34,12 @@ def main():
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--chunks", type=int, default=128, help="sequences per minibatch")
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--ent", type=float, default=0.01)
+    ap.add_argument("--ent", type=float, default=0.003, help="entropy bonus (summed over the 6 heads; 0.01 made entropy climb once the imitation faded)")
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--bc", type=float, default=1.0, help="starting weight of the imitation loss toward the game's own assists (worker teach(): feet and when to let go of the shot key)")
-    ap.add_argument("--bc-fade", type=float, default=1.0, help="the imitation weight falls linearly to 0 as the CPU grade climbs this far above where it started (0 = off at once)")
+    ap.add_argument("--bc-min", type=float, default=0.1, help="the imitation weight never fades below this (a floor that keeps feet, timing and lets anchored)")
+    ap.add_argument("--bc-fade", type=float, default=2.0, help="the imitation weight falls linearly to 0 as the CPU grade climbs this far above where it started (0 = off at once)")
     a = ap.parse_args()
     assert a.T % a.L == 0
     torch.set_num_threads(a.threads)
@@ -51,7 +52,7 @@ def main():
     old = torch.load(ck_path, map_location="cpu", weights_only=False) if a.resume and os.path.exists(ck_path) else None
     if old: meta.update(old.get("meta") or {})
     meta.setdefault("bc_from", meta["grade"])  # (the grade the imitation fades from: where this run began with it)
-    bc_w = lambda: a.bc * (max(0.0, 1 - (meta["grade"] - meta["bc_from"]) / a.bc_fade) if a.bc_fade > 0 else 0.0)
+    bc_w = lambda: max(min(a.bc, a.bc_min), a.bc * (max(0.0, 1 - (meta["grade"] - meta["bc_from"]) / a.bc_fade) if a.bc_fade > 0 else 0.0))
     cfg = lambda: {"opp": {"grade": [meta["grade"] - a.span, meta["grade"]], "rivals": a.rivals}, "autoLunge": a.auto_lunge, "offline": a.offline, "ping": ping}
 
     G = a.workers * a.per
@@ -206,9 +207,13 @@ def main():
             lat = [x for s in seats for x in s["react"]]
             rt = f"{np.percentile(lat, 10):.0f}/{np.median(lat):.0f}" if lat else "-"
             sw = np.mean([e["win"] > 0 for e in rec_snap]) if rec_snap else 0
+            secs = sum(e["ticks"] for e in allm) / 240 or 1
+            turns = sum(e["seats"][0].get("flips", 0) for e in allm) / secs
+            wand = sum(e["seats"][0].get("wander", 0) for e in allm) / secs
+            asked = sum(s.get("appeals", 0) for s in seats); given = sum(s.get("granted", 0) for s in seats)
             print(f"[{(time.time() - t0) / 60:.1f} min] it {meta['it']} steps {meta['steps']} eps {meta['episodes']} | {a.T * R / roll_s:.0f} seat-dec/s | "
                   f"VS CPU grade {meta['grade']:.2f} (last {len(rc)}): win {win:.0%} pt-diff {sc:+.1f} hits {hits:.1f} | vs snaps {sw:.0%} ({len(rec_snap)}, pool {len(pool)}) | self {len(rec_self)} | "
-                  f"keys/s {kps:.1f} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + " | "
+                  f"keys/s {kps:.1f} turns/s {turns:.2f} idle-walk {wand:.0%} lets {given}/{asked} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + " | "
                   f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} bc {np.mean(stats['bc']):.2f}x{bc_w():.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
             if len(rc) >= 200 and win >= a.promote and meta["grade"] < 4.3:
                 meta["grade"] = round(min(4.3, meta["grade"] + a.step), 2)
