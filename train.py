@@ -1,4 +1,5 @@
-import argparse, collections, os, random, time
+import argparse, collections, copy, os, random, time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 from common import CPU, POLICY, Net, Workers, adopt, load, save
@@ -80,6 +81,7 @@ def main():
         net = Net(names, heads).to(dev)
         opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
     hidden = net.hidden
+    actor = copy.deepcopy(net).eval()
     print(f"workers={a.workers} envs={G} seats={R} obs={len(names)} heads={[(h['name'], len(h['opts'])) for h in heads]} device={dev} "
           f"grade={meta['grade']:.2f} ping={ping} offline={a.offline} auto_lunge={a.auto_lunge}", flush=True)
 
@@ -91,7 +93,35 @@ def main():
             o = Net(names, heads, hidden).to(dev).eval(); o.load_state_dict(e["sd"]); opps[sid] = o
         return opps[sid]
 
+    def update(obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0):
+        tu = time.time()
+        C = a.T // a.L
+        seq = lambda z: z.reshape(C, a.L, R, *z.shape[2:]).transpose(0, 1).reshape(a.L, C * R, *z.shape[2:])
+        O, A, LP, ADV, RET, ST, M = map(seq, (obs_b, act_b, lp_b, adv, ret, st_b, m_b))
+        hh = torch.stack([h for h, _ in h0]).reshape(C * R, -1); cc = torch.stack([c for _, c in h0]).reshape(C * R, -1)
+        use = torch.nonzero(M.sum(0) > 0).squeeze(1)
+        am, asd = ADV[M > 0].mean(), ADV[M > 0].std() + 1e-8
+        stats = collections.defaultdict(list)
+        for _ in range(a.epochs):
+            for idx in use[torch.randperm(len(use), device=dev)].split(a.chunks):
+                logits, v = net.seq(O[:, idx], (hh[idx], cc[idx]), ST[:, idx])
+                lp, ent = net.evaluate(logits, A[:, idx])
+                mk = M[:, idx]; n = mk.sum().clamp(min=1)
+                ad = (ADV[:, idx] - am) / asd
+                ratio = torch.exp(lp - LP[:, idx])
+                pl = -(torch.min(ratio * ad, ratio.clamp(0.8, 1.2) * ad) * mk).sum() / n
+                vl = 0.5 * (((v - RET[:, idx]) ** 2) * mk).sum() / n
+                en = (ent * mk).sum() / n
+                loss = pl + 0.5 * vl - a.ent * en
+                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+                stats["pl"].append(pl.item()); stats["vl"].append(vl.item()); stats["ent"].append(en.item())
+                stats["kl"].append((((LP[:, idx] - lp) * mk).sum() / n).item())
+        stats["n"] = m_b.sum().item()
+        net.norm.update(obs_b[m_b > 0])
+        return stats, time.time() - tu
+
     H = len(heads)
+    ex, fut, stats, upd_s = ThreadPoolExecutor(1), None, None, 0.0
     state, ostate = net.init_state(R, dev), net.init_state(R, dev)
     start = torch.ones(R, device=dev)
     rec_cpu, rec_snap, rec_self = collections.deque(maxlen=200), collections.deque(maxlen=200), collections.deque(maxlen=200)
@@ -108,8 +138,8 @@ def main():
                 for t in range(a.T):
                     if t % a.L == 0: h0.append((state[0].clone(), state[1].clone()))
                     x = torch.as_tensor(W.obs, device=dev)
-                    logits, v, state = net.step(x, state, start)
-                    act, lp = net.sample(logits)
+                    logits, v, state = actor.step(x, state, start)
+                    act, lp = actor.sample(logits)
                     learn = np.ones(R, bool); learn[seat1] = (kind == POLICY) & (snap < 0)
                     ostart = start.clone()
                     for sid in set(snap[snap > 0].tolist()):
@@ -132,7 +162,7 @@ def main():
                         else: rec_self.append(e)
                         kind[i], snap[i] = nk[i], ns[i]
                         roll(i)
-                _, last_v, _ = net.step(torch.as_tensor(W.obs, device=dev), state, start)
+                _, last_v, _ = actor.step(torch.as_tensor(W.obs, device=dev), state, start)
                 adv = torch.zeros_like(r_b); g = torch.zeros(R, device=dev)
                 for t in reversed(range(a.T)):
                     nv = last_v if t == a.T - 1 else v_b[t + 1]
@@ -142,29 +172,12 @@ def main():
                 ret = adv + v_b
             roll_s = time.time() - tr
 
-            C = a.T // a.L
-            seq = lambda z: z.reshape(C, a.L, R, *z.shape[2:]).transpose(0, 1).reshape(a.L, C * R, *z.shape[2:])
-            O, A, LP, ADV, RET, ST, M = map(seq, (obs_b, act_b, lp_b, adv, ret, st_b, m_b))
-            hh = torch.stack([h for h, _ in h0]).reshape(C * R, -1); cc = torch.stack([c for _, c in h0]).reshape(C * R, -1)
-            use = torch.nonzero(M.sum(0) > 0).squeeze(1)
-            am, asd = ADV[M > 0].mean(), ADV[M > 0].std() + 1e-8
-            stats = collections.defaultdict(list)
-            for _ in range(a.epochs):
-                for idx in use[torch.randperm(len(use), device=dev)].split(a.chunks):
-                    logits, v = net.seq(O[:, idx], (hh[idx], cc[idx]), ST[:, idx])
-                    lp, ent = net.evaluate(logits, A[:, idx])
-                    mk = M[:, idx]; n = mk.sum().clamp(min=1)
-                    ad = (ADV[:, idx] - am) / asd
-                    ratio = torch.exp(lp - LP[:, idx])
-                    pl = -(torch.min(ratio * ad, ratio.clamp(0.8, 1.2) * ad) * mk).sum() / n
-                    vl = 0.5 * (((v - RET[:, idx]) ** 2) * mk).sum() / n
-                    en = (ent * mk).sum() / n
-                    loss = pl + 0.5 * vl - a.ent * en
-                    opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
-                    stats["pl"].append(pl.item()); stats["vl"].append(vl.item()); stats["ent"].append(en.item())
-                    stats["kl"].append((((LP[:, idx] - lp) * mk).sum() / n).item())
-            net.norm.update(obs_b[m_b > 0])
-            meta["it"] += 1; meta["steps"] += int(m_b.sum().item())
+            if fut is not None:
+                stats, upd_s = fut.result()
+                actor.load_state_dict(net.state_dict())
+            if stats is None:
+                fut = ex.submit(update, obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0); continue
+            meta["it"] += 1; meta["steps"] += int(stats["n"])
 
             if meta["it"] % a.snap_every == 0:
                 pool.append({"id": meta["next_id"], "sd": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}, "names": names, "heads": heads})
@@ -175,6 +188,7 @@ def main():
                     gone = pool.pop(random.choice(drop))["id"]; meta["snap"].pop(str(gone), None); opps.pop(gone, None)
                 torch.save(pool, pool_path + ".part"); os.replace(pool_path + ".part", pool_path)
             save(ck_path, net, opt, meta)
+            fut = ex.submit(update, obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0)
 
             rc = list(rec_cpu)
             win = np.mean([e["win"] > 0 for e in rc]) if rc else 0
@@ -192,14 +206,15 @@ def main():
             print(f"[{(time.time() - t0) / 60:.1f} min] it {meta['it']} steps {meta['steps']} eps {meta['episodes']} | {a.T * R / roll_s:.0f} seat-dec/s | "
                   f"VS CPU grade {meta['grade']:.2f} (last {len(rc)}): win {win:.0%} pt-diff {sc:+.1f} hits {hits:.1f} | vs snaps {sw:.0%} ({len(rec_snap)}, pool {len(pool)}) | self {len(rec_self)} | "
                   f"keys/s {kps:.1f} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + " | "
-                  f"ent {np.mean(stats['ent']):.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
+                  f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
             if len(rc) >= 200 and win >= a.promote and meta["grade"] < 4.3:
                 meta["grade"] = round(min(4.3, meta["grade"] + a.step), 2)
                 meta.setdefault("promoted", {})[str(meta["grade"])] = meta["steps"]
                 W.set_cfg(cfg()); rec_cpu.clear()
-                save(ck_path, net, opt, meta)
                 print(f"PROMOTED: CPU opponents now grade {meta['grade'] - a.span:.2f}..{meta['grade']:.2f}", flush=True)
     finally:
+        if fut is not None:
+            fut.result(); meta["it"] += 1; save(ck_path, net, opt, meta)
         W.close()
 
 

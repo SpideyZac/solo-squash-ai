@@ -12,7 +12,14 @@ RL bot for Solo Squash (solosquash.com) that plays like a human. Same pattern as
 
 ## Why Node and not a Rust port
 
-The game is ~115 plain unminified scripts on `globalThis.SQ`; 53 of them (physics, swings, sim, match, CPU opponent, referee...) have no browser globals and load as-is in Node `vm`. Measured: ~7.8k sim steps/s per core for CPU vs CPU (32x realtime at 240 Hz), ~16-17k ticks/s per worker process with the agent (~70x realtime). Profile: physics.js `fly`/`step` 34%, courtcraft.js (CPU planner) 16%, sim.js 15%. A Rust port would be 30k+ lines of physics, swing, referee and opponent logic that would drift from the live game on every update (it changes often); the sim already outruns what PPO on one GPU consumes. Not worth it.
+The game is ~115 plain unminified scripts on `globalThis.SQ`; 53 of them (physics, swings, sim, match, CPU opponent, referee...) have no browser globals and load as-is in Node `vm`. Measured: ~7.8k sim steps/s per core for CPU vs CPU (32x realtime at 240 Hz), ~16-17k ticks/s per worker process with the agent (~70x realtime). Profile: physics.js `fly`/`step` 34%, courtcraft.js (CPU planner) 16%, sim.js 15%. With the speedups below the agent worker does ~1.7x that. A Rust port would be 30k+ lines of physics, swing, referee and opponent logic that would drift from the live game on every update (it changes often); the sim already outruns what PPO on one GPU consumes. Not worth it.
+
+## Speedups
+
+- `planAhead` is skipped (`SQ.Sim.prototype.planAhead` no-op in worker.mjs, `SQ_AHEAD=1` turns it back on). It runs the lob/serve floor solver ahead of the strike only to fill the `shots.js` `AHEAD` cache so the strike frame doesn't stutter in a browser; the strike computes the same answers anyway. It was 46% of worker time. `uv run check_sim.py` plays seeded matches both ways and checks the obs are bit-identical (also ~1.7x faster). Run it after every game update; if it says `DIFFERS`, remove the no-op until understood.
+- PPO update runs in a background thread (like ../zero-k-ai) while the next rollout plays, with a separate `actor` copy of the net for the rollout, synced after each update. So the rollout policy is one update behind the learner (PPO's ratio uses the actor's logprobs, so this is just slightly off-policy). Snapshots and checkpoint saves happen between updates, never during one.
+- No rendering, no browser scripts: the sim is a fixed 240 Hz step loop with nothing else. JSON over pipes is <1% of worker time, not worth shared memory.
+- Not done: CUDA graphs for inference (zero-k has them). The net is a small MLP + LSTMCell and the run is sim-bound, so not worth it until the GPU shows up as the bottleneck.
 
 ## Layout
 
@@ -54,6 +61,6 @@ Sampled per match, so every match is a slightly different person:
 ## Updating (game patch)
 
 1. `uv run game.py pull` (pulls, rebuilds sim.json, diffs). Read `game/diff.md`, especially `SIM` files and `ui.js` key changes.
-2. Smoke: `uv run train.py --minutes 2 --workers 4 --out runs/smoke`. `game load: missing ...` names what broke.
+2. Smoke: `uv run train.py --minutes 2 --workers 4 --out runs/smoke`. `game load: missing ...` names what broke. Then `uv run check_sim.py` (planAhead skip still exact).
 3. A changed obs or action layout migrates by name on `--resume` (see above); check the `MIGRATED` line.
 4. `.\stop.ps1`, `.\start.ps1`.

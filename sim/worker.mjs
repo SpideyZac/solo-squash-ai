@@ -5,6 +5,7 @@ const { load, rules } = await import('./game.mjs');
 
 const HZ = 240, DT = 1 / HZ, HIST = 112;
 const { SQ, shots: SHOTS } = load();
+if (process.env.SQ_AHEAD !== '1') SQ.Sim.prototype.planAhead = function () {};
 const C = SQ.Physics.COURT;
 const ARROWS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
 const ARROW_AIM = [[-1, 0], [1, 0], [0, 1], [0, -1]];
