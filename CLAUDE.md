@@ -8,6 +8,7 @@ RL bot for Solo Squash (solosquash.com) that plays like a human. Same pattern as
 - This dev machine: smoke runs only (`--minutes` 3 or less, `--out runs/smoke`). Real training on the training PC (see ../openfrontai CLAUDE.md: i7-14700F 28 threads, 31.7 GB, RTX 5070).
 - Optimize for simplicity and throughput, not polish.
 - Never hand-edit pulled game code. The sim is loaded as the site ships it.
+- Use CodeGraph (`codegraph_explore` with projectPath, or `codegraph explore "<query>"` in a shell) before grep/Read to find code, ours and the game's. `codegraph.json` forces the gitignored `game/current/*.js` into the index (vendor/prev/diff excluded). Index in `.codegraph/` (gitignored); `game.py pull` runs `codegraph sync` after a game update, `codegraph index` rebuilds.
 
 ## Why Node and not a Rust port
 

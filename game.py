@@ -1,4 +1,4 @@
-import argparse, difflib, hashlib, json, os, re, shutil, sys, time, urllib.request
+import argparse, difflib, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.request
 
 SITE = "https://solosquash.com/"
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game")
@@ -39,6 +39,7 @@ def pull():
     print(f"saved {len(man)} files to game/current")
     build()
     if os.path.exists(os.path.join(ROOT, "prev")): diff()
+    if shutil.which("codegraph"): subprocess.run(["codegraph", "sync", os.path.dirname(ROOT)], check=False)
 
 
 def build():

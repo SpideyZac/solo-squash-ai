@@ -1,0 +1,4 @@
+{
+  "include": ["game/current/*.js"],
+  "exclude": ["game/current/vendor/", "game/prev/", "game/diff/"]
+}
