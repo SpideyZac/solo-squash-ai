@@ -1,4 +1,4 @@
-import base64, json, os, subprocess, sys, threading
+import base64, json, os, subprocess, sys, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -177,7 +177,11 @@ def migrate(sd, old_names, old_heads, names, heads, hidden):
 def save(path, net, opt, meta, pool=None):
     tmp = path + ".part"
     torch.save({"net": net.state_dict(), "opt": opt.state_dict() if opt else None, "names": net.names, "heads": net.heads, "hidden": net.hidden, "meta": meta}, tmp)
-    os.replace(tmp, path)
+    for k in range(40):
+        try: return os.replace(tmp, path)
+        except PermissionError:
+            if k == 39: print(f"save skipped: {path} is held open by another process", flush=True)
+            else: time.sleep(0.25)
 
 
 def load(path, device="cpu", names=None, heads=None):
