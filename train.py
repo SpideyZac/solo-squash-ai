@@ -2,7 +2,7 @@ import argparse, collections, copy, os, random, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
-from common import CPU, POLICY, Net, Workers, adopt, load, save
+from common import CPU, POLICY, Bank, Net, Workers, adopt, load, save
 
 
 def main():
@@ -86,13 +86,7 @@ def main():
     print(f"workers={a.workers} envs={G} seats={R} obs={len(names)} heads={[(h['name'], len(h['opts'])) for h in heads]} device={dev} "
           f"grade={meta['grade']:.2f} ping={ping} offline={a.offline} auto_lunge={a.auto_lunge}", flush=True)
 
-    opps = {}
-
-    def opp_net(sid):
-        if sid not in opps:
-            e = next(p for p in pool if p["id"] == sid)
-            o = Net(names, heads, hidden).to(dev).eval(); o.load_state_dict(e["sd"]); opps[sid] = o
-        return opps[sid]
+    bank = [None]
 
     def update(obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0):
         tu = time.time()
@@ -143,11 +137,11 @@ def main():
                     act, lp = actor.sample(logits)
                     learn = np.ones(R, bool); learn[seat1] = (kind == POLICY) & (snap < 0)
                     ostart = start.clone()
-                    for sid in set(snap[snap > 0].tolist()):
-                        rows = torch.as_tensor(seat1[(kind == POLICY) & (snap == sid)], device=dev)
-                        lo, _, (hh, cc) = opp_net(sid).step(x[rows], (ostate[0][rows], ostate[1][rows]), ostart[rows])
-                        act[rows] = opp_net(sid).sample(lo)[0]
-                        ostate[0][rows], ostate[1][rows] = hh, cc
+                    vs = (kind == POLICY) & (snap > 0)
+                    if vs.any():
+                        if bank[0] is None: bank[0] = Bank(pool, net.sizes, dev)
+                        rows = torch.as_tensor(seat1[vs], device=dev)
+                        act[rows], ostate[0][rows], ostate[1][rows] = bank[0].step(x[rows], ostate[0][rows], ostate[1][rows], ostart[rows], np.array([bank[0].at[i] for i in snap[vs]]))
                     _, rew, done, info = W.step(act.cpu().numpy(), nk, a.skip)
                     obs_b[t], act_b[t], lp_b[t], v_b[t], st_b[t] = x, act, lp, v, start
                     m_b[t] = torch.as_tensor(learn, dtype=torch.float32, device=dev)
@@ -186,7 +180,8 @@ def main():
                 used = set(snap.tolist()) | set(ns.tolist())
                 drop = [j for j in range(len(pool) - 5) if pool[j]["id"] not in used]
                 if len(pool) > a.pool and drop:
-                    gone = pool.pop(random.choice(drop))["id"]; meta["snap"].pop(str(gone), None); opps.pop(gone, None)
+                    gone = pool.pop(random.choice(drop))["id"]; meta["snap"].pop(str(gone), None)
+                bank[0] = None
                 torch.save(pool, pool_path + ".part"); os.replace(pool_path + ".part", pool_path)
             save(ck_path, net, opt, meta)
             if meta["it"] % a.export_every == 0: save(os.path.join(a.out, "policy.pt"), net, None, meta)

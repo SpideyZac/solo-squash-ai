@@ -124,13 +124,50 @@ class Net(nn.Module):
         return [torch.distributions.Categorical(logits=l) for l in torch.split(logits, self.sizes, -1)]
 
     def sample(self, logits, greedy=False):
-        ds = self.dist(logits)
-        a = torch.stack([d.probs.argmax(-1) if greedy else d.sample() for d in ds], -1)
-        return a, sum(d.log_prob(a[..., i]) for i, d in enumerate(ds))
+        return sample_heads(logits, self.sizes, greedy)
 
     def evaluate(self, logits, a):
         ds = self.dist(logits)
         return sum(d.log_prob(a[..., i]) for i, d in enumerate(ds)), sum(d.entropy() for d in ds)
+
+
+def sample_heads(logits, sizes, greedy=False):
+    acts, lp = [], 0
+    for l in torch.split(logits, sizes, -1):
+        ls = torch.log_softmax(l, -1)
+        a = ls.argmax(-1) if greedy else (ls - torch.log(-torch.log(torch.rand_like(ls).clamp_(1e-10, 1.0)))).argmax(-1)
+        acts.append(a); lp = lp + ls.gather(-1, a.unsqueeze(-1)).squeeze(-1)
+    return torch.stack(acts, -1), lp
+
+
+class Bank:
+    KEYS = ["norm.mean", "norm.var", "enc.0.weight", "enc.0.bias", "enc.2.weight", "enc.2.bias",
+            "lstm.weight_ih", "lstm.weight_hh", "lstm.bias_ih", "lstm.bias_hh", "pi.weight", "pi.bias"]
+
+    def __init__(self, pool, sizes, dev):
+        self.at = {p["id"]: k for k, p in enumerate(pool)}
+        self.sizes = sizes
+        self.w = {k: torch.stack([p["sd"][k].float() for p in pool]).to(dev) for k in self.KEYS} if pool else {}
+
+    def step(self, x, h, c, start, k):
+        u, g = np.unique(k, return_inverse=True)
+        order = np.argsort(g, kind="stable"); pos = np.empty_like(order)
+        cnt = np.bincount(g); pos[order] = np.arange(len(g)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        dev = x.device
+        G, P, U = torch.as_tensor(g, device=dev), torch.as_tensor(pos, device=dev), torch.as_tensor(u, device=dev)
+        pad = lambda v: v.new_zeros(len(u), int(cnt.max()), v.shape[-1]).index_put_((G, P), v)
+        w = {n: t[U] for n, t in self.w.items()}
+        lin = lambda W, b, v: torch.baddbmm(w[b].unsqueeze(1), v, w[W].transpose(1, 2))
+        keep = (1 - start).unsqueeze(-1)
+        X, Hh, Cc = pad(x), pad(h * keep), pad(c * keep)
+        z = ((X - w["norm.mean"].unsqueeze(1)) / torch.sqrt(w["norm.var"].unsqueeze(1) + 1e-8)).clamp(-10, 10)
+        e = torch.tanh(lin("enc.2.weight", "enc.2.bias", torch.tanh(lin("enc.0.weight", "enc.0.bias", z))))
+        gt = lin("lstm.weight_ih", "lstm.bias_ih", e) + lin("lstm.weight_hh", "lstm.bias_hh", Hh)
+        i, f, gg, o = gt.chunk(4, -1)
+        Cc = torch.sigmoid(f) * Cc + torch.sigmoid(i) * torch.tanh(gg)
+        Hh = torch.sigmoid(o) * torch.tanh(Cc)
+        logits = lin("pi.weight", "pi.bias", Hh)[G, P]
+        return sample_heads(logits, self.sizes)[0], Hh[G, P], Cc[G, P]
 
 
 def head_keys(heads):
