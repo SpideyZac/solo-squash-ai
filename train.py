@@ -2,7 +2,7 @@ import argparse, collections, copy, os, random, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
-from common import CPU, POLICY, Bank, Net, Workers, adopt, load, save
+from common import CPU, POLICY, TEACH, Bank, Net, Workers, adopt, load, save
 
 
 def main():
@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--ent", type=float, default=0.01)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--bc", type=float, default=1.0, help="starting weight of the imitation loss toward the game's own assists (worker teach(): feet and when to let go of the shot key)")
+    ap.add_argument("--bc-fade", type=float, default=1.0, help="the imitation weight falls linearly to 0 as the CPU grade climbs this far above where it started (0 = off at once)")
     a = ap.parse_args()
     assert a.T % a.L == 0
     torch.set_num_threads(a.threads)
@@ -48,6 +50,8 @@ def main():
     meta = {"steps": 0, "episodes": 0, "grade": a.grade, "it": 0, "next_id": 1, "snap": {}}
     old = torch.load(ck_path, map_location="cpu", weights_only=False) if a.resume and os.path.exists(ck_path) else None
     if old: meta.update(old.get("meta") or {})
+    meta.setdefault("bc_from", meta["grade"])  # (the grade the imitation fades from: where this run began with it)
+    bc_w = lambda: a.bc * (max(0.0, 1 - (meta["grade"] - meta["bc_from"]) / a.bc_fade) if a.bc_fade > 0 else 0.0)
     cfg = lambda: {"opp": {"grade": [meta["grade"] - a.span, meta["grade"]], "rivals": a.rivals}, "autoLunge": a.auto_lunge, "offline": a.offline, "ping": ping}
 
     G = a.workers * a.per
@@ -88,11 +92,11 @@ def main():
 
     bank = [None]
 
-    def update(obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0):
+    def update(obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0, y_b, bw):
         tu = time.time()
         C = a.T // a.L
         seq = lambda z: z.reshape(C, a.L, R, *z.shape[2:]).transpose(0, 1).reshape(a.L, C * R, *z.shape[2:])
-        O, A, LP, ADV, RET, ST, M = map(seq, (obs_b, act_b, lp_b, adv, ret, st_b, m_b))
+        O, A, LP, ADV, RET, ST, M, Y = map(seq, (obs_b, act_b, lp_b, adv, ret, st_b, m_b, y_b))
         hh = torch.stack([h for h, _ in h0]).reshape(C * R, -1); cc = torch.stack([c for _, c in h0]).reshape(C * R, -1)
         use = torch.nonzero(M.sum(0) > 0).squeeze(1)
         am, asd = ADV[M > 0].mean(), ADV[M > 0].std() + 1e-8
@@ -107,9 +111,10 @@ def main():
                 pl = -(torch.min(ratio * ad, ratio.clamp(0.8, 1.2) * ad) * mk).sum() / n
                 vl = 0.5 * (((v - RET[:, idx]) ** 2) * mk).sum() / n
                 en = (ent * mk).sum() / n
-                loss = pl + 0.5 * vl - a.ent * en
+                bc = (net.imitate(logits, Y[:, idx]) * mk).sum() / n
+                loss = pl + 0.5 * vl - a.ent * en + bw * bc
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
-                stats["pl"].append(pl.item()); stats["vl"].append(vl.item()); stats["ent"].append(en.item())
+                stats["pl"].append(pl.item()); stats["vl"].append(vl.item()); stats["ent"].append(en.item()); stats["bc"].append(bc.item())
                 stats["kl"].append((((LP[:, idx] - lp) * mk).sum() / n).item())
         stats["n"] = m_b.sum().item()
         net.norm.update(obs_b[m_b > 0])
@@ -127,12 +132,13 @@ def main():
             obs_b = torch.zeros(a.T, R, len(names), device=dev); act_b = torch.zeros(a.T, R, H, dtype=torch.long, device=dev)
             lp_b = torch.zeros(a.T, R, device=dev); v_b = torch.zeros(a.T, R, device=dev); r_b = torch.zeros(a.T, R, device=dev)
             st_b = torch.zeros(a.T, R, device=dev); d_b = torch.zeros(a.T, R, device=dev); m_b = torch.zeros(a.T, R, device=dev)
+            y_b = torch.full((a.T, R, TEACH), -1, dtype=torch.long, device=dev)
             h0 = []
             tr = time.time()
             with torch.no_grad():
                 for t in range(a.T):
                     if t % a.L == 0: h0.append((state[0].clone(), state[1].clone()))
-                    x = torch.as_tensor(W.obs, device=dev)
+                    x = torch.as_tensor(W.obs, device=dev); y_b[t] = torch.as_tensor(W.teach, device=dev)
                     logits, v, state = actor.step(x, state, start)
                     act, lp = actor.sample(logits)
                     learn = np.ones(R, bool); learn[seat1] = (kind == POLICY) & (snap < 0)
@@ -171,7 +177,7 @@ def main():
                 stats, upd_s = fut.result()
                 actor.load_state_dict(net.state_dict())
             if stats is None:
-                fut = ex.submit(update, obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0); continue
+                fut = ex.submit(update, obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0, y_b, bc_w()); continue
             meta["it"] += 1; meta["steps"] += int(stats["n"])
 
             if meta["it"] % a.snap_every == 0:
@@ -185,7 +191,7 @@ def main():
                 torch.save(pool, pool_path + ".part"); os.replace(pool_path + ".part", pool_path)
             save(ck_path, net, opt, meta)
             if meta["it"] % a.export_every == 0: save(os.path.join(a.out, "policy.pt"), net, None, meta)
-            fut = ex.submit(update, obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0)
+            fut = ex.submit(update, obs_b, act_b, lp_b, adv, ret, st_b, m_b, h0, y_b, bc_w())
 
             rc = list(rec_cpu)
             win = np.mean([e["win"] > 0 for e in rc]) if rc else 0
@@ -203,7 +209,7 @@ def main():
             print(f"[{(time.time() - t0) / 60:.1f} min] it {meta['it']} steps {meta['steps']} eps {meta['episodes']} | {a.T * R / roll_s:.0f} seat-dec/s | "
                   f"VS CPU grade {meta['grade']:.2f} (last {len(rc)}): win {win:.0%} pt-diff {sc:+.1f} hits {hits:.1f} | vs snaps {sw:.0%} ({len(rec_snap)}, pool {len(pool)}) | self {len(rec_self)} | "
                   f"keys/s {kps:.1f} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + " | "
-                  f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
+                  f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} bc {np.mean(stats['bc']):.2f}x{bc_w():.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
             if len(rc) >= 200 and win >= a.promote and meta["grade"] < 4.3:
                 meta["grade"] = round(min(4.3, meta["grade"] + a.step), 2)
                 meta.setdefault("promoted", {})[str(meta["grade"])] = meta["steps"]

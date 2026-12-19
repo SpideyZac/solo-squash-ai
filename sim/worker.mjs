@@ -15,6 +15,44 @@ const { KEYS, HEADS, frame, human, Seat, gauss } = makeAgent(SQ, SHOTS);
 const rnd = (a, b) => a + Math.random() * (b - a);
 const irnd = (a, b) => Math.floor(rnd(a, b + 1));
 
+/* The teacher: what the game's own assists would have done for a seat right now, as labels for the policy's heads, to imitate
+   early in training (train.py --bc). Seen from the true state, not the seat's delayed sight. [move_x, move_z, shot, shift, space, let], -1 = no say:
+   - feet: footwork 'full' (sim.js updatePlayer: run to p.spot, where the ball is best met) while the ball is yours to play,
+     and autoT (match.clearSpot, the T or out of the way) once you have played it.
+   - shot key: 1 = hold some shot key, 0 = none. Which shot stays the policy's. Pressed as soon as there is a ball to play or a
+     serve to toss; let go where the assisted swing would start (sim.js updateArm: contact - lead), early by the seat's own
+     finger delay. With no ball coming and no serve, no key.
+   - Shift, Space, F: up. No assist presses them (the variant, a lunge or bounce, a let appeal): left to the policy to find. */
+const MOVE_DEAD = 0.15, READY_AT = 0.8;
+function teach(env, i) {
+  const sim = env.sim, m = sim.match, p = sim.players[i], h = sim.hold, r = sim.rally, sw = p.swing, seat = env.seats[i];
+  const out = [-1, -1, -1, 0, 0, 0];
+  if (p.ai || m.state === 'over') return [-1, -1, -1, -1, -1, -1];
+  const fingers = (seat.h.motor + 6) / HZ, lead = sw && sw.kind && SQ.Swings[sw.kind] ? SQ.Swings[sw.kind].lead : 0.11;
+  if (h) {
+    if (h.who === i) out[2] = h.state === 'toss' && h.tc - sim.time <= lead + fingers ? 0 : 1;
+    return out;
+  }
+  if (!r || r.over || m.state !== 'rally') return out;
+  const win = sim.legalWindow(i);
+  let goal = null;
+  if (win) {
+    goal = p.spot;
+    // (the key goes down once the ball is within reach of a swing soon: a racket held ready slows your feet)
+    const c = sw && sw.phase === 'prep' ? sw.contact : sw ? null : sim.findContact(p, win), dt = c ? c.t - sim.time : Infinity;
+    out[2] = sw && sw.phase !== 'prep' ? 0 : dt <= lead + fingers ? 0 : dt < READY_AT ? 1 : 0;
+  } else {
+    out[2] = 0;
+    if (r.by === i) goal = m.clearSpot(i);
+  }
+  if (goal) {
+    const dx = goal.x - p.x, dz = goal.z - p.z;
+    out[0] = dx < -MOVE_DEAD ? 0 : dx > MOVE_DEAD ? 2 : 1;
+    out[1] = dz < -MOVE_DEAD ? 0 : dz > MOVE_DEAD ? 2 : 1;
+  }
+  return out;
+}
+
 const STUB_AI = { serveHabit: () => null, rememberServe: () => {}, serveDelay: 0 };
 const UPDATE_PLAYER = SQ.Sim.prototype.updatePlayer;
 const SETUP_SERVE = SQ.Match.prototype.setupServe;
@@ -67,6 +105,8 @@ class Env {
 
   observe() { return [this.seats[0].observe(), this.mode === POLICY ? this.seats[1].observe() : new Array(DIM).fill(0)]; }
 
+  teach() { return [teach(this, 0), this.mode === POLICY ? teach(this, 1) : [-1, -1, -1, -1, -1, -1]]; }
+
   step(acts, skip) {
     const sim = this.sim, m = sim.match, live = this.mode === POLICY ? [0, 1] : [0];
     const ev0 = this.seats.map((s) => s.events), r = [0, 0];
@@ -102,7 +142,7 @@ class Env {
     if (over || trunc) {
       const win = m.winner === 0 ? 1 : m.winner === 1 ? -1 : Math.sign(m.points[0] - m.points[1]);
       if (over) { r[0] += RW.win * win; r[1] -= RW.win * win; }
-      const seat = (x) => ({ events: x.events, strikes: x.strikes, labels: x.labels, react: x.react, h: x.h });
+      const seat = (x) => ({ events: x.events, strikes: x.strikes, labels: x.labels, react: x.react, h: x.h, reviews: x.reviews, reviewsWon: m.tally[x.i].reviewsWon });
       info = { mode: this.mode, win, score: [m.points[0], m.points[1]], to: m.to, grade: this.oppInfo.grade, opp: this.oppInfo.name, ping: this.ping,
         ticks: this.steps, trunc, seats: this.mode === POLICY ? [seat(this.seats[0]), seat(this.seats[1])] : [seat(this.seats[0])] };
       if (trunc) info.term = this.observe().map((o) => Buffer.from(new Float32Array(o).buffer).toString('base64'));
@@ -121,20 +161,21 @@ if (new Set(NAMES).size !== DIM) throw new Error('duplicate obs names');
 let envs = [];
 const pack = (rows) => Buffer.from(new Float32Array(rows.flat()).buffer).toString('base64');
 const obsAll = () => pack(envs.flatMap((e) => e.observe()));
+const teachAll = () => envs.flatMap((e) => e.teach()).flat();
 const rl = readline.createInterface({ input: process.stdin });
 for await (const line of rl) {
   const msg = JSON.parse(line);
   try {
     if (msg.cmd === 'make') {
       envs = msg.modes.map((md) => new Env(msg.cfg, md));
-      out({ obs: obsAll(), names: NAMES, heads: HEADS, mode: envs.map((e) => e.mode) });
+      out({ obs: obsAll(), teach: teachAll(), names: NAMES, heads: HEADS, mode: envs.map((e) => e.mode) });
     } else if (msg.cmd === 'cfg') {
       for (const e of envs) e.cfg = msg.cfg;
       out({ ok: true });
     } else if (msg.cmd === 'step') {
       const res = envs.map((e, k) => { e.next = msg.next[k]; return e.step([msg.act[2 * k], msg.act[2 * k + 1]], msg.skip || 12); });
       for (const e of envs) for (const o of e.observe()) if (o.length !== DIM) throw new Error(`obs length ${o.length} != ${DIM}`);
-      out({ obs: obsAll(), rew: res.flatMap((x) => x.r), done: res.map((x) => x.done), info: res.map((x) => x.info), mode: envs.map((e) => e.mode) });
+      out({ obs: obsAll(), teach: teachAll(), rew: res.flatMap((x) => x.r), done: res.map((x) => x.done), info: res.map((x) => x.info), mode: envs.map((e) => e.mode) });
     } else if (msg.cmd === 'close') break;
   } catch (e) { out({ err: String(e?.stack || e).slice(0, 2000) }); }
 }

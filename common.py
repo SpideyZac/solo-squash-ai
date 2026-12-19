@@ -6,6 +6,7 @@ import torch.nn as nn
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(ROOT, "sim", "worker.mjs")
 CPU, POLICY = 0, 1
+TEACH = 6  # worker teach(): labels for heads move_x, move_z, shot (0 none, 1 any key), shift, space, let; -1 = no label
 
 
 def unpack(s, n):
@@ -23,6 +24,7 @@ class Workers:
         self.names, self.heads = rs[0]["names"], rs[0]["heads"]
         self.dim, self.n = len(self.names), workers * per
         self.obs = np.concatenate([unpack(r["obs"], 2 * per) for r in rs])
+        self.teach = np.array([x for r in rs for x in r["teach"]], np.int64).reshape(-1, TEACH)
         self.mode = np.array([m for r in rs for m in r["mode"]])
 
     def _err(self, p):
@@ -47,6 +49,7 @@ class Workers:
         act, nxt, P = np.asarray(act).tolist(), np.asarray(nxt).tolist(), self.per
         rs = self._all([{"cmd": "step", "act": act[i * 2 * P:(i + 1) * 2 * P], "next": nxt[i * P:(i + 1) * P], "skip": skip} for i in range(self.W)])
         self.obs = np.concatenate([unpack(r["obs"], 2 * P) for r in rs])
+        self.teach = np.array([x for r in rs for x in r["teach"]], np.int64).reshape(-1, TEACH)
         self.mode = np.array([m for r in rs for m in r["mode"]])
         rew = np.array([x for r in rs for x in r["rew"]], np.float32)
         done = np.array([x for r in rs for x in r["done"]], bool)
@@ -129,6 +132,19 @@ class Net(nn.Module):
     def evaluate(self, logits, a):
         ds = self.dist(logits)
         return sum(d.log_prob(a[..., i]) for i, d in enumerate(ds)), sum(d.entropy() for d in ds)
+
+    def imitate(self, logits, y):
+        """Cross-entropy toward the teacher's labels y [..., TEACH] (worker teach()), summed over the labelled heads; -1 = none.
+        For the shot head the label is only key or no key: the log of the whole chance of some key (or of option 0)."""
+        ls = torch.split(logits, self.sizes, -1)
+        ce = torch.zeros(logits.shape[:-1], device=logits.device)
+        for i in (0, 1, 3, 4, 5):
+            ok = y[..., i] >= 0
+            ce = ce - torch.log_softmax(ls[i], -1).gather(-1, y[..., i].clamp(min=0).unsqueeze(-1)).squeeze(-1) * ok
+        s = torch.log_softmax(ls[2], -1)
+        key = torch.logsumexp(s[..., 1:], -1)
+        ce = ce - torch.where(y[..., 2] == 1, key, s[..., 0]) * (y[..., 2] >= 0)
+        return ce
 
 
 def sample_heads(logits, sizes, greedy=False):

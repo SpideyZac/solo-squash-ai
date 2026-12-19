@@ -16,6 +16,7 @@ export function makeAgent(SQ, SHOTS) {
   const STATES = ['ready', 'rally', 'dying', 'pause', 'asked', 'decision', 'review', 'interval', 'over'];
   const PHASES = ['prep', 'forward', 'follow'];
   const AIM_GRACE = 0.13, DOUBLE_TAP = 0.4;
+  const CALL_KEY = { 'NO LET': 'N', LET: 'L', STROKE: 'S' };
 
   const rnd = (a, b) => a + Math.random() * (b - a);
   const irnd = (a, b) => Math.floor(rnd(a, b + 1));
@@ -53,6 +54,7 @@ export function makeAgent(SQ, SHOTS) {
       this.shotAt = -1e9; this.tappedAt = -1e9;
       this.bucket = this.h.burst;
       this.events = 0; this.strikes = 0; this.labels = {}; this.react = []; this.oppStrikeAt = null; this.holdT = 0;
+      this.reviews = 0; this.revFor = null; this.revAt = null;
     }
 
     get sim() { return this.env.sim; }
@@ -111,7 +113,37 @@ export function makeAgent(SQ, SHOTS) {
       try { sim.release(KEYS[k], v, 0, false); } finally { sim.players = P; }
     }
 
+    /** Should we send this decision upstairs? Only from what the decision card shows a person: the call, who it is for, the
+        "of 10 referees" split, reviews left and the score. The split stands in for the chance of each true call. Upheld or
+        overturned against us loses the review; a call the split favours at least as much as the truth comes back
+        inconclusive half the time (officiating.js lookAgain), and an inconclusive one is kept and changes nothing. */
+    wantsReview(m, d) {
+      const Ref = SQ.Referee, i = this.i, ten = SQ.Reasons.ten(d), now = d.call && d.call.call;
+      if (!ten || !(now in CALL_KEY)) return false;
+      const p = {}; for (const c in CALL_KEY) p[c] = ten[CALL_KEY[c]] / 10;
+      const cur = Ref.liking(d.winner, i);
+      let gain = 0, lose = p[now];
+      for (const c in CALL_KEY) {
+        if (c === now) continue;
+        const flip = p[c] * (p[now] >= p[c] ? 0.5 : 1), v = Ref.liking(Ref.winnerOf({ call: c, to: 'striker' }, d.striker), i);
+        gain += flip * (v - cur);
+        if (v < cur) lose += flip;
+      }
+      const late = Math.max(m.points[0], m.points[1]) >= m.to - 1;
+      const worth = late ? 0 : m.reviews[i] === 1 ? 0.6 : 0.3; // in liking units (2 = the point)
+      return gain > lose * worth;
+    }
+
+    /** Reviews: decided once per decision, asked after the same sight and finger delay as a key. */
+    referee(steps) {
+      const m = this.sim.match, d = m && m.pending;
+      if (!d || !m.canReviewNow || !m.canReviewNow(this.i)) return;
+      if (this.revFor !== d) { this.revFor = d; this.revAt = this.wantsReview(m, d) ? steps + this.h.see + this.h.motor : null; }
+      if (this.revAt !== null && steps >= this.revAt) { this.revAt = null; if (m.review(this.i)) this.reviews++; }
+    }
+
     fingers(steps) {
+      this.referee(steps);
       const { keys, want, h } = this;
       this.bucket = Math.min(h.burst, this.bucket + h.rate);
       for (let k = 0; k < NK; k++) {
