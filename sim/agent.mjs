@@ -137,11 +137,12 @@ export function makeAgent(SQ, SHOTS) {
       return gain > lose * worth;
     }
 
-    /** Reviews: decided once per decision, asked after the same sight and finger delay as a key. */
+    /** Reviews: decided once per decision, asked after the sight and finger delay of a key plus a person's moment to think
+        it over (0.5-2.2 s, never past the review window, d.window, less 0.5 s). */
     referee(steps) {
       const m = this.sim.match, d = m && m.pending;
       if (!d || !m.canReviewNow || !m.canReviewNow(this.i)) return;
-      if (this.revFor !== d) { this.revFor = d; this.revAt = this.wantsReview(m, d) ? steps + this.h.see + this.h.motor : null; }
+      if (this.revFor !== d) { this.revFor = d; this.revAt = this.wantsReview(m, d) ? steps + this.h.see + this.h.motor + Math.round(rnd(0.5, Math.max(0.6, Math.min(2.2, (d.window || 2.8) - 0.5 - (this.h.see + this.h.motor) / HZ))) * HZ) : null; }
       if (this.revAt !== null && steps >= this.revAt) { this.revAt = null; if (m.review(this.i)) this.reviews++; }
     }
 

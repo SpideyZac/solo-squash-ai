@@ -9,7 +9,9 @@ if (process.env.SQ_AHEAD !== '1') SQ.Sim.prototype.planAhead = function () {};
 const C = SQ.Physics.COURT;
 // still: per second an arrow is held with no ball live (stand and celebrate, don't wander). flip: per direction change (Seat.setWant),
 // 3x for a turn straight round. let: a let or stroke given on your own appeal; noLet: a no let on one
-const RW = { point: 1, win: 2, strike: 0.05, key: 0.0005, hold: 0.002, still: 0.04, flip: 0.0015, let: 0.2, noLet: 0.3 };
+// Losing counts more than winning (lose: x on a point or the match lost). rally: per second of live rally, so neither drags it out
+const RW = { point: 1, win: 2, lose: 1.5, rally: 0.01, strike: 0.05, key: 0.0005, hold: 0.002, still: 0.04, flip: 0.0015, let: 0.2, noLet: 0.3 };
+const pay = (r, w, v) => { r[w] += v; r[w ^ 1] -= v * RW.lose; };
 const CPU = 0, POLICY = 1;
 const pingFor = (cfg) => (Math.random() < cfg.offline ? 0 : Math.round(rnd(cfg.ping[0], cfg.ping[1])));
 const { makeAgent } = await import('./agent.mjs');
@@ -128,7 +130,7 @@ class Env {
       this.referee();
       this.steps++;
       for (const e of sim.out) {
-        if (e.type === 'point') { const w = e.winner === 0 ? 1 : -1; r[0] += RW.point * w; r[1] -= RW.point * w; }
+        if (e.type === 'point') { if (e.winner === 0 || e.winner === 1) pay(r, e.winner, RW.point); }
         else if (e.type === 'strike' && !e.dead && (e.who === 0 || e.who === 1)) {
           const st = this.seats[e.who];
           this.lastStrike[e.who] = this.steps;
@@ -143,6 +145,7 @@ class Env {
       }
       sim.out.length = 0;
       const h = sim.hold;
+      if (m.state === 'rally' && sim.rally && !sim.rally.over) { r[0] -= RW.rally * DT; r[1] -= RW.rally * DT; }
       for (const i of live) {
         const st = this.seats[i];
         if (h && h.who === i && h.state === 'ready') { if ((st.holdT += DT) > 4) r[i] -= RW.hold; } else st.holdT = 0;
@@ -156,7 +159,7 @@ class Env {
     let info = null;
     if (over || trunc) {
       const win = m.winner === 0 ? 1 : m.winner === 1 ? -1 : Math.sign(m.points[0] - m.points[1]);
-      if (over) { r[0] += RW.win * win; r[1] -= RW.win * win; }
+      if (over && win) pay(r, win > 0 ? 0 : 1, RW.win);
       const seat = (x) => ({ events: x.events, strikes: x.strikes, labels: x.labels, react: x.react, h: x.h, reviews: x.reviews, reviewsWon: m.tally[x.i].reviewsWon,
         flips: x.flips, wander: x.wander, appeals: x.appeals, granted: x.granted });
       info = { mode: this.mode, win, score: [m.points[0], m.points[1]], to: m.to, grade: this.oppInfo.grade, opp: this.oppInfo.name, ping: this.ping,
