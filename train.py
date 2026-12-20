@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--bc", type=float, default=1.0, help="starting weight of the imitation loss toward the game's own assists (worker teach(): feet and when to let go of the shot key)")
     ap.add_argument("--bc-min", type=float, default=0.1, help="the imitation weight never fades below this (a floor that keeps feet, timing and lets anchored)")
+    ap.add_argument("--bc-timing", type=float, default=0.5, help="the imitation weight on when to let go of the shot key (shot key down/up and the when head) never falls below this: the teacher times swings better than the policy has learned to")
     ap.add_argument("--bc-fade", type=float, default=2.0, help="the imitation weight falls linearly to 0 as the CPU grade climbs this far above where it started (0 = off at once)")
     a = ap.parse_args()
     assert a.T % a.L == 0
@@ -78,7 +79,9 @@ def main():
         net, ck = load(ck_path, dev, names, heads)
         opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
         if ck["changed"]: print(f"MIGRATED checkpoint: {ck['changed']}. Optimizer state reset.", flush=True)
-        elif ck.get("opt"): opt.load_state_dict(ck["opt"])
+        elif ck.get("opt"):
+            opt.load_state_dict(ck["opt"])
+            for g in opt.param_groups: g["lr"] = a.lr  # (--lr wins over the saved one, so a resume can lower it)
         if os.path.exists(pool_path):
             pool = torch.load(pool_path, map_location="cpu", weights_only=False)
             for p in pool: p["sd"], p["names"], p["heads"] = adopt(p, names, heads, net.hidden), names, heads
@@ -112,10 +115,11 @@ def main():
                 pl = -(torch.min(ratio * ad, ratio.clamp(0.8, 1.2) * ad) * mk).sum() / n
                 vl = 0.5 * (((v - RET[:, idx]) ** 2) * mk).sum() / n
                 en = (ent * mk).sum() / n
-                bc = (net.imitate(logits, Y[:, idx]) * mk).sum() / n
-                loss = pl + 0.5 * vl - a.ent * en + bw * bc
+                rest, tim = net.imitate(logits, Y[:, idx])
+                bc = (rest * mk).sum() / n; bt = (tim * mk).sum() / n
+                loss = pl + 0.5 * vl - a.ent * en + bw * bc + max(bw, a.bc_timing) * bt
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
-                stats["pl"].append(pl.item()); stats["vl"].append(vl.item()); stats["ent"].append(en.item()); stats["bc"].append(bc.item())
+                stats["pl"].append(pl.item()); stats["vl"].append(vl.item()); stats["ent"].append(en.item()); stats["bc"].append(bc.item()); stats["bt"].append(bt.item())
                 stats["kl"].append((((LP[:, idx] - lp) * mk).sum() / n).item())
         stats["n"] = m_b.sum().item()
         net.norm.update(obs_b[m_b > 0])
@@ -211,10 +215,13 @@ def main():
             turns = sum(e["seats"][0].get("flips", 0) for e in allm) / secs
             wand = sum(e["seats"][0].get("wander", 0) for e in allm) / secs
             asked = sum(s.get("appeals", 0) for s in seats); given = sum(s.get("granted", 0) for s in seats)
+            en_, es_, eq_ = np.sum([s.get("err", [0, 0, 0]) for s in seats], 0) if seats else (0, 0, 0)
+            em = es_ / max(en_, 1); esd = np.sqrt(max(0, eq_ / max(en_, 1) - em * em))
+            dasked = sum(s.get("appealsDying", 0) for s in seats); dgiven = sum(s.get("grantedDying", 0) for s in seats)
             print(f"[{(time.time() - t0) / 60:.1f} min] it {meta['it']} steps {meta['steps']} eps {meta['episodes']} | {a.T * R / roll_s:.0f} seat-dec/s | "
                   f"VS CPU grade {meta['grade']:.2f} (last {len(rc)}): win {win:.0%} pt-diff {sc:+.1f} hits {hits:.1f} | vs snaps {sw:.0%} ({len(rec_snap)}, pool {len(pool)}) | self {len(rec_self)} | "
-                  f"keys/s {kps:.1f} turns/s {turns:.2f} idle-walk {wand:.0%} lets {given}/{asked} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + " | "
-                  f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} bc {np.mean(stats['bc']):.2f}x{bc_w():.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
+                  f"keys/s {kps:.1f} turns/s {turns:.2f} idle-walk {wand:.0%} lets rally {given - dgiven}/{asked - dasked} dead {dgiven}/{dasked} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + f" err {em * 1000:+.0f}+-{esd * 1000:.0f}ms | "
+                  f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} bc {np.mean(stats['bc']):.2f}x{bc_w():.2f} time {np.mean(stats['bt']):.2f}x{max(bc_w(), a.bc_timing):.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
             if len(rc) >= 200 and win >= a.promote and meta["grade"] < 4.3:
                 meta["grade"] = round(min(4.3, meta["grade"] + a.step), 2)
                 meta.setdefault("promoted", {})[str(meta["grade"])] = meta["steps"]

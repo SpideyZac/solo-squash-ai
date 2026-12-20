@@ -5,6 +5,7 @@ export function makeAgent(SQ, SHOTS) {
   const ARROW_AIM = [[-1, 0], [1, 0], [0, 1], [0, -1]];
   const KEYS = [...ARROWS, ...SHOTS.map((s) => s.code), 'ShiftLeft', 'Space', 'KeyF'];
   const NK = KEYS.length, K_SHOT = 4, K_SHIFT = 4 + SHOTS.length, K_SPACE = K_SHIFT + 1, K_LET = K_SHIFT + 2;
+  const WHEN = [0, 2, 4, 6, 8, 10];
   const HEADS = [
     { name: 'move_x', opts: ['left', 'none', 'right'] },
     { name: 'move_z', opts: ['up', 'none', 'down'] },
@@ -12,6 +13,9 @@ export function makeAgent(SQ, SHOTS) {
     { name: 'shift', opts: ['up', 'down'] },
     { name: 'space', opts: ['up', 'down'] },
     { name: 'let', opts: ['up', 'down'] },
+    // ticks to wait, on top of the finger delay, before this decision's shot key change: a person lets go when they mean to,
+    // not on a 50 ms grid (decisions come every --skip 12 ticks; the Perfect window is +-35 ms)
+    { name: 'when', opts: WHEN.map(String) },
   ];
   const STATES = ['ready', 'rally', 'dying', 'pause', 'asked', 'decision', 'review', 'interval', 'over'];
   const PHASES = ['prep', 'forward', 'follow'];
@@ -55,9 +59,10 @@ export function makeAgent(SQ, SHOTS) {
       this.bucket = this.h.burst;
       this.events = 0; this.strikes = 0; this.labels = {}; this.react = []; this.oppStrikeAt = null; this.holdT = 0; this.wander = 0;
       this.reviews = 0; this.revFor = null; this.revAt = null;
-      this.appeals = 0; this.granted = 0; this.appealed = false;
+      this.appeals = 0; this.granted = 0; this.appealed = false; this.appealsDying = 0; this.grantedDying = 0; this.appealedDying = false;
       this.dir = [1, 1]; this.lastDir = [0, 0]; this.dirAt = [-1e9, -1e9]; this.flips = 0;
       this.won = 0; this.lost = 0; this.cheerAt = null; this.cheerKind = null;
+      this.lastErr = 0; this.lastErrT = -1e9; this.seenStruck = null; this.errN = 0; this.errS = 0; this.errQ = 0;
     }
 
     get sim() { return this.env.sim; }
@@ -96,7 +101,8 @@ export function makeAgent(SQ, SHOTS) {
         sim.stretchKey(i, this.input.mx, this.input.mz, twice);
       } else if (k === K_LET) {
         const m = sim.match;
-        if (m && (m.state === 'rally' || m.state === 'dying') && m.appeal(i)) { this.appeals++; this.appealed = true; }
+        const dying = m && m.state === 'dying';
+        if (m && (m.state === 'rally' || dying) && m.appeal(i)) { this.appeals++; this.appealed = true; this.appealedDying = dying; if (dying) this.appealsDying++; }
       }
     }
 
@@ -201,8 +207,9 @@ export function makeAgent(SQ, SHOTS) {
         if (old) { this.lastDir[ax] = old; this.dirAt[ax] = steps; }
         this.dir[ax] = v; this.flips += back ? 3 : 1;
       }
+      const late = WHEN[a[6] || 0];
       for (let k = 0; k < NK; k++) {
-        if (next[k] !== w[k]) { w[k] = next[k]; this.wantAt[k] = steps; this.readyAt[k] = steps + Math.max(4, this.h.motor + gauss() * this.h.jitter); }
+        if (next[k] !== w[k]) { w[k] = next[k]; this.wantAt[k] = steps; this.readyAt[k] = steps + (k >= K_SHOT && k < K_SHIFT ? late : 0) + Math.max(4, this.h.motor + gauss() * this.h.jitter); }
       }
     }
 
@@ -250,6 +257,11 @@ export function makeAgent(SQ, SHOTS) {
       const p = this.sim.players[s], a = p.arm;
       add('me.stamina', p.stamina ?? 1); add('me.cap', p.cap ?? 1); add('me.arm', a ? 1 : 0); add('me.armHeld', a && a.held ? 1 : 0);
       add('me.armHeldFor', a ? Math.min(1.5, this.sim.time - (a.c0 || a.t0)) : 0); add('me.recover', p.recover > 0 ? 1 : 0);
+      // how your last stroke was timed, once you have seen it (the game shows Early / Perfect / Late on every one)
+      const st = this.sim.struck, now = this.sim.time;
+      if (st && st !== this.seenStruck && st.who === s && st.timing && now - st.t >= this.h.see / HZ) { this.seenStruck = st; this.lastErr = st.timing.err; this.lastErrT = now; }
+      add('me.lastTiming', clamp(this.lastErr / 0.1, -1, 1)); add('me.lastTimingAge', clamp((now - this.lastErrT) / 5, 0, 1));
+      add('me.motor', this.h.motor / 22); add('me.see', this.h.see / 46); // (your own finger and eye lag: a person knows theirs from practice)
       add('me.sinceShotKey', clamp((this.sim.time - this.shotAt) / 2, 0, 1));
       for (let k = 0; k < NK; k++) add('key.' + KEYS[k], this.keys[k]);
       for (let k = 0; k < 4; k++) add('aimKey.' + KEYS[k], this.keys[k] && this.arrowAim[k] ? 1 : 0);
@@ -258,5 +270,5 @@ export function makeAgent(SQ, SHOTS) {
     }
   }
 
-  return { KEYS, NK, HEADS, ARROW_AIM, AIM_GRACE, K_SHOT, K_SHIFT, K_SPACE, K_LET, frame, human, Seat, clamp, gauss };
+  return { KEYS, NK, HEADS, WHEN, ARROW_AIM, AIM_GRACE, K_SHOT, K_SHIFT, K_SPACE, K_LET, frame, human, Seat, clamp, gauss };
 }

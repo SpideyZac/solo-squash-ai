@@ -6,7 +6,7 @@ import torch.nn as nn
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(ROOT, "sim", "worker.mjs")
 CPU, POLICY = 0, 1
-TEACH = 6  # worker teach(): labels for heads move_x, move_z, shot (0 none, 1 any key), shift, space, let; -1 = no label
+TEACH = 7  # worker teach(): labels for heads move_x, move_z, shot (0 none, 1 any key), shift, space, let, when; -1 = no label
 
 
 def unpack(s, n):
@@ -134,17 +134,15 @@ class Net(nn.Module):
         return sum(d.log_prob(a[..., i]) for i, d in enumerate(ds)), sum(d.entropy() for d in ds)
 
     def imitate(self, logits, y):
-        """Cross-entropy toward the teacher's labels y [..., TEACH] (worker teach()), summed over the labelled heads; -1 = none.
-        For the shot head the label is only key or no key: the log of the whole chance of some key (or of option 0)."""
+        """Cross-entropy toward the teacher's labels y [..., TEACH] (worker teach()); -1 = none. Returns (feet/buttons/let, timing):
+        timing is the shot head as key or no key (the log of the whole chance of some key, or of option 0) plus the when head."""
         ls = torch.split(logits, self.sizes, -1)
-        ce = torch.zeros(logits.shape[:-1], device=logits.device)
-        for i in (0, 1, 3, 4, 5):
-            ok = y[..., i] >= 0
-            ce = ce - torch.log_softmax(ls[i], -1).gather(-1, y[..., i].clamp(min=0).unsqueeze(-1)).squeeze(-1) * ok
+        ce = lambda i: -torch.log_softmax(ls[i], -1).gather(-1, y[..., i].clamp(min=0).unsqueeze(-1)).squeeze(-1) * (y[..., i] >= 0)
+        rest = sum(ce(i) for i in (0, 1, 3, 4, 5))
         s = torch.log_softmax(ls[2], -1)
         key = torch.logsumexp(s[..., 1:], -1)
-        ce = ce - torch.where(y[..., 2] == 1, key, s[..., 0]) * (y[..., 2] >= 0)
-        return ce
+        timing = -torch.where(y[..., 2] == 1, key, s[..., 0]) * (y[..., 2] >= 0) + ce(6)
+        return rest, timing
 
 
 def sample_heads(logits, sizes, greedy=False):
