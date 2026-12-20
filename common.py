@@ -1,4 +1,4 @@
-import base64, json, os, subprocess, sys, threading, time
+import base64, json, math, os, subprocess, sys, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -7,6 +7,11 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(ROOT, "sim", "worker.mjs")
 CPU, POLICY = 0, 1
 TEACH = 7  # worker teach(): labels for heads move_x, move_z, shot (0 none, 1 any key), shift, space, let, when; -1 = no label
+# Play never picks an option under this chance (its head renormalized over the rest; the likeliest always stays). A person
+# doesn't hit Shift by accident: at 20 decisions/s the 0.1% stray presses added up, and sampling everything won 41% where
+# greedy won 79% (grade 1.75); a 3% cut won 56%, 10% won 67%. The variety left comes from the options above it and the per-match human model.
+# PPO's logprobs stay those of the whole distribution (slightly off-policy, like the one-update-behind actor).
+CUT = 0.1
 
 
 def unpack(s, n):
@@ -133,12 +138,13 @@ class Net(nn.Module):
         ds = self.dist(logits)
         return sum(d.log_prob(a[..., i]) for i, d in enumerate(ds)), sum(d.entropy() for d in ds)
 
-    def imitate(self, logits, y):
-        """Cross-entropy toward the teacher's labels y [..., TEACH] (worker teach()); -1 = none. Returns (feet/buttons/let, timing):
+    def imitate(self, logits, y, feet=1.0):
+        """Cross-entropy toward the teacher's labels y [..., TEACH] (worker teach()); -1 = none. feet scales the move heads' part
+        (train.py --bc-feet). Returns (feet/buttons/let, timing):
         timing is the shot head as key or no key (the log of the whole chance of some key, or of option 0) plus the when head."""
         ls = torch.split(logits, self.sizes, -1)
         ce = lambda i: -torch.log_softmax(ls[i], -1).gather(-1, y[..., i].clamp(min=0).unsqueeze(-1)).squeeze(-1) * (y[..., i] >= 0)
-        rest = sum(ce(i) for i in (0, 1, 3, 4, 5))
+        rest = feet * (ce(0) + ce(1)) + sum(ce(i) for i in (3, 4, 5))
         s = torch.log_softmax(ls[2], -1)
         key = torch.logsumexp(s[..., 1:], -1)
         timing = -torch.where(y[..., 2] == 1, key, s[..., 0]) * (y[..., 2] >= 0) + ce(6)
@@ -146,10 +152,12 @@ class Net(nn.Module):
 
 
 def sample_heads(logits, sizes, greedy=False):
+    """Returns (actions, logprob under the whole distribution). Sampling drops options under CUT (see there)."""
     acts, lp = [], 0
     for l in torch.split(logits, sizes, -1):
         ls = torch.log_softmax(l, -1)
-        a = ls.argmax(-1) if greedy else (ls - torch.log(-torch.log(torch.rand_like(ls).clamp_(1e-10, 1.0)))).argmax(-1)
+        cut = ls if CUT <= 0 else ls.masked_fill((ls < math.log(CUT)) & (ls < ls.max(-1, keepdim=True).values), -1e9)
+        a = ls.argmax(-1) if greedy else (cut - torch.log(-torch.log(torch.rand_like(ls).clamp_(1e-10, 1.0)))).argmax(-1)
         acts.append(a); lp = lp + ls.gather(-1, a.unsqueeze(-1)).squeeze(-1)
     return torch.stack(acts, -1), lp
 

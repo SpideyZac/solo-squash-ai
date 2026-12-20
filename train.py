@@ -2,6 +2,7 @@ import argparse, collections, copy, os, random, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
+import common
 from common import CPU, POLICY, TEACH, Bank, Net, Workers, adopt, load, save
 
 
@@ -41,8 +42,11 @@ def main():
     ap.add_argument("--bc-min", type=float, default=0.1, help="the imitation weight never fades below this (a floor that keeps feet, timing and lets anchored)")
     ap.add_argument("--bc-timing", type=float, default=0.5, help="the imitation weight on when to let go of the shot key (shot key down/up and the when head) never falls below this: the teacher times swings better than the policy has learned to")
     ap.add_argument("--bc-fade", type=float, default=2.0, help="the imitation weight falls linearly to 0 as the CPU grade climbs this far above where it started (0 = off at once)")
+    ap.add_argument("--bc-feet", type=float, default=1.0, help="scale on the feet part of the imitation (footwork to the ball, autoT back to the T after you play): 0 = feet are the policy's own, where it stands is left to the points it wins")
+    ap.add_argument("--cut", type=float, default=common.CUT, help="never sample an action option under this chance (common.CUT); 0 = sample everything")
     a = ap.parse_args()
     assert a.T % a.L == 0
+    common.CUT = a.cut
     torch.set_num_threads(a.threads)
     os.makedirs(a.out, exist_ok=True)
     ck_path, pool_path = os.path.join(a.out, "ckpt.pt"), os.path.join(a.out, "pool.pt")
@@ -115,7 +119,7 @@ def main():
                 pl = -(torch.min(ratio * ad, ratio.clamp(0.8, 1.2) * ad) * mk).sum() / n
                 vl = 0.5 * (((v - RET[:, idx]) ** 2) * mk).sum() / n
                 en = (ent * mk).sum() / n
-                rest, tim = net.imitate(logits, Y[:, idx])
+                rest, tim = net.imitate(logits, Y[:, idx], a.bc_feet)
                 bc = (rest * mk).sum() / n; bt = (tim * mk).sum() / n
                 loss = pl + 0.5 * vl - a.ent * en + bw * bc + max(bw, a.bc_timing) * bt
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
@@ -217,10 +221,11 @@ def main():
             asked = sum(s.get("appeals", 0) for s in seats); given = sum(s.get("granted", 0) for s in seats)
             en_, es_, eq_ = np.sum([s.get("err", [0, 0, 0]) for s in seats], 0) if seats else (0, 0, 0)
             em = es_ / max(en_, 1); esd = np.sqrt(max(0, eq_ / max(en_, 1) - em * em))
+            dives = sum(s.get("dives", 0) for s in seats) / max(len(seats), 1); lunges = sum(s.get("lunges", 0) for s in seats) / max(len(seats), 1)
             dasked = sum(s.get("appealsDying", 0) for s in seats); dgiven = sum(s.get("grantedDying", 0) for s in seats)
             print(f"[{(time.time() - t0) / 60:.1f} min] it {meta['it']} steps {meta['steps']} eps {meta['episodes']} | {a.T * R / roll_s:.0f} seat-dec/s | "
                   f"VS CPU grade {meta['grade']:.2f} (last {len(rc)}): win {win:.0%} pt-diff {sc:+.1f} hits {hits:.1f} | vs snaps {sw:.0%} ({len(rec_snap)}, pool {len(pool)}) | self {len(rec_self)} | "
-                  f"keys/s {kps:.1f} turns/s {turns:.2f} idle-walk {wand:.0%} lets rally {given - dgiven}/{asked - dasked} dead {dgiven}/{dasked} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + f" err {em * 1000:+.0f}+-{esd * 1000:.0f}ms | "
+                  f"keys/s {kps:.1f} turns/s {turns:.2f} idle-walk {wand:.0%} lets rally {given - dgiven}/{asked - dasked} dead {dgiven}/{dasked} dives/lunges {dives:.2f}/{lunges:.1f} react p10/med {rt} ms | timing " + " ".join(f"{k}:{v / tot:.0%}" for k, v in lab.most_common(3)) + f" err {em * 1000:+.0f}+-{esd * 1000:.0f}ms | "
                   f"upd {upd_s:.1f}s | ent {np.mean(stats['ent']):.2f} bc {np.mean(stats['bc']):.2f}x{bc_w():.2f} time {np.mean(stats['bt']):.2f}x{max(bc_w(), a.bc_timing):.2f} vl {np.mean(stats['vl']):.3f} kl {np.mean(stats['kl']):.4f}", flush=True)
             if len(rc) >= 200 and win >= a.promote and meta["grade"] < 4.3:
                 meta["grade"] = round(min(4.3, meta["grade"] + a.step), 2)

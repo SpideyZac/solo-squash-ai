@@ -29,7 +29,8 @@ const irnd = (a, b) => Math.floor(rnd(a, b + 1));
      serve to toss; let go where the assisted swing would start (sim.js updateArm: contact - lead), early by the seat's own
      finger delay: on the last decision before that moment, with when = the ticks to wait within the decision so the key
      comes up on it, not up to 50 ms late. With no ball coming and no serve, no key.
-   - Shift, Space: up. No assist presses them (the variant, a lunge or bounce): left to the policy to find.
+   - Shift, Space: no say in a rally (the variant, a lunge, a dive, the clear: no assist presses them right, left to the policy
+     and the reward; labelling them up every decision kept pushing them down and the bot never dived); up with no live ball.
    - F: down while the game's let cue would show in a rally (officiating.js offering(), for either seat): something to ask about
      that has lasted a moment (Watch.stillThere) and an appeal is allowed now; or, with the ball dead and the point lost, only
      if there was something a moment before (Watch.worst at level 2, a real case), not on every lost point as the cue does.
@@ -38,11 +39,11 @@ const irnd = (a, b) => Math.floor(rnd(a, b + 1));
 const MOVE_GO = 0.3, MOVE_STOP = 0.1, READY_AT = 0.8;
 function teach(env, i) {
   const sim = env.sim, m = sim.match, p = sim.players[i], h = sim.hold, r = sim.rally, sw = p.swing, seat = env.seats[i];
-  const out = [-1, -1, -1, 0, 0, 0, -1];
+  const out = [-1, -1, -1, -1, -1, 0, -1];
   if (p.ai || m.state === 'over') return [-1, -1, -1, -1, -1, -1, -1];
   const prev = env.taught[i];
   if (seat.dead()) {
-    out[0] = out[1] = 1; out[2] = 0; prev[0] = prev[1] = 1;
+    out[0] = out[1] = 1; out[2] = out[3] = out[4] = 0; prev[0] = prev[1] = 1;
     const w = m.state === 'dying' && m.dead && m.dead.winner !== i && m.canAppeal(i) ? m.watch.worst(m.dead.at, m.watch.reachBack(p)) : null;
     out[5] = w && w.level >= 2 ? 1 : 0;
     return out;
@@ -57,6 +58,7 @@ function teach(env, i) {
     return true;
   };
   if (h) {
+    out[3] = out[4] = 0;
     if (h.who === i) out[2] = h.state === 'toss' && letGo(h.tc - sim.time - lead) ? 0 : 1;
     return out;
   }
@@ -167,7 +169,8 @@ class Env {
           const st = this.seats[e.appeal]; st.appealed = false;
           if (e.call === 'NO LET') r[e.appeal] -= RW.noLet;
           else if (e.call === 'LET' || e.call === 'STROKE') { r[e.appeal] += RW.let; st.granted++; if (st.appealedDying) st.grantedDying++; }
-        } else if (e.type === 'matchover') over = true;
+        } else if ((e.type === 'dive' || e.type === 'scramble' || e.type === 'lunge') && (e.who === 0 || e.who === 1)) this.seats[e.who][e.type === 'lunge' ? 'lunges' : 'dives']++;
+        else if (e.type === 'matchover') over = true;
       }
       sim.out.length = 0;
       const h = sim.hold;
@@ -187,7 +190,7 @@ class Env {
       const win = m.winner === 0 ? 1 : m.winner === 1 ? -1 : Math.sign(m.points[0] - m.points[1]);
       if (over && win) pay(r, win > 0 ? 0 : 1, RW.win);
       const seat = (x) => ({ events: x.events, strikes: x.strikes, labels: x.labels, react: x.react, h: x.h, reviews: x.reviews, reviewsWon: m.tally[x.i].reviewsWon,
-        flips: x.flips, wander: x.wander, appeals: x.appeals, granted: x.granted, appealsDying: x.appealsDying, grantedDying: x.grantedDying, err: [x.errN, x.errS, x.errQ] });
+        flips: x.flips, wander: x.wander, appeals: x.appeals, granted: x.granted, appealsDying: x.appealsDying, grantedDying: x.grantedDying, dives: x.dives, lunges: x.lunges, err: [x.errN, x.errS, x.errQ] });
       info = { mode: this.mode, win, score: [m.points[0], m.points[1]], to: m.to, grade: this.oppInfo.grade, opp: this.oppInfo.name, ping: this.ping,
         ticks: this.steps, trunc, seats: this.mode === POLICY ? [seat(this.seats[0]), seat(this.seats[1])] : [seat(this.seats[0])] };
       if (trunc) info.term = this.observe().map((o) => Buffer.from(new Float32Array(o).buffer).toString('base64'));

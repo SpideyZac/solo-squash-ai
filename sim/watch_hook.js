@@ -2,7 +2,7 @@
   const SQ = window.SQ, app = window.SQUASH.app, sim = app.sim;
   const SHOTS = Object.entries(SQ.Keys.codes).filter(([c]) => c.startsWith('Key')).map(([code, v]) => ({ code, shot: v[0], aim: v[1] }));
   const A = makeAgent(SQ, SHOTS);
-  const HZ = 240, HIST = 112, SKIP = 12;
+  const HZ = 240, HIST = 112, SKIP = 12, CUT = 0.1;
   const OVR = Object.assign({}, SQ.STANDARD, SQ.UNAIDED, {
     swing: 'manual', footwork: 'off', autoT: false, autoDive: false, autoLunge: false,
     warmup: false, between: 'quick', highlights: false, letCue: false, timing: false, landing: false, stand: false,
@@ -56,6 +56,8 @@
       else {
         let m = -Infinity; for (let j = 0; j < n; j++) m = Math.max(m, lg[off + j]);
         const p = []; let t = 0; for (let j = 0; j < n; j++) { p.push(Math.exp(lg[off + j] - m)); t += p[j]; }
+        // (as common.py CUT: never an option under 10%; the likeliest, at p = 1 here, always stays)
+        const lim = CUT * t; for (let j = 0; j < n; j++) if (p[j] < lim) { t -= p[j]; p[j] = 0; }
         let r = Math.random() * t; while (k < n - 1 && (r -= p[k]) > 0) k++;
       }
       act.push(k); off += n;

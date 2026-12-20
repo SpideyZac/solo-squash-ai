@@ -57,7 +57,7 @@ export function makeAgent(SQ, SHOTS) {
       this.arrowAt = new Float64Array(4).fill(-1e9); this.arrowAim = new Uint8Array(4);
       this.shotAt = -1e9; this.tappedAt = -1e9;
       this.bucket = this.h.burst;
-      this.events = 0; this.strikes = 0; this.labels = {}; this.react = []; this.oppStrikeAt = null; this.holdT = 0; this.wander = 0;
+      this.events = 0; this.strikes = 0; this.labels = {}; this.react = []; this.oppStrikeAt = null; this.holdT = 0; this.wander = 0; this.dives = 0; this.lunges = 0;
       this.reviews = 0; this.revFor = null; this.revAt = null;
       this.appeals = 0; this.granted = 0; this.appealed = false; this.appealsDying = 0; this.grantedDying = 0; this.appealedDying = false;
       this.dir = [1, 1]; this.lastDir = [0, 0]; this.dirAt = [-1e9, -1e9]; this.flips = 0;
